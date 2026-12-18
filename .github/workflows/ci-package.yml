@@ -15,6 +15,7 @@ on:
     branches:
       - dev
       - main
+      - test/shared-rdp-runtime-rc2
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -234,6 +235,23 @@ jobs:
           Move-Item -LiteralPath $backendRepo -Destination $target
           Write-Host "已预置后端源码：$branch@$($env:SOURCE_SHA.Substring(0, 7))"
 
+      - name: Include the matching original AUTO-MAS bootstrap Runtime
+        if: ${{ github.repository == 'AITNR/AUTO-MAS' && github.ref == 'refs/heads/test/shared-rdp-runtime-rc2' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath 'res/runtime-version.txt' -Raw).Trim()
+          if ($version -cne 'v0.1.31') { throw 'Unpinned AUTO-MAS bootstrap Runtime version' }
+          $name = "auto-mas-runtime-$version.exe"
+          $file = Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest -Uri "https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/releases/download/$version/$name" -OutFile $file -MaximumRetryCount 3
+          if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine '2dccda9c6852e6b8443c3faead6de881a133d729d0478ee81ef1b59674fc6dfe') { throw 'AUTO-MAS bootstrap Runtime hash differs' }
+          $events = @(& $file --output ndjson --protocol 1 version)
+          if ($LASTEXITCODE -ne 0) { throw 'AUTO-MAS bootstrap Runtime does not start' }
+          $result = $events | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object type -eq 'result'
+          if (-not $result.success -or $result.details.runtimeVersion -cne $version) { throw 'AUTO-MAS bootstrap Runtime reported the wrong version' }
+          Copy-Item -LiteralPath $file -Destination 'frontend/dist/win-unpacked/resources/auto-mas-runtime.exe'
+
       - name: 生成便携包
         env:
           PORTABLE_NAME: AUTO-MAS-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.zip
@@ -322,6 +340,10 @@ jobs:
           $repair = Start-Process -FilePath $currentSetup -ArgumentList $flags -Wait -PassThru
           if ($repair.ExitCode -ne 0 -or (Test-Path -LiteralPath $marker)) { throw '中断安装未成功修复' }
 
+          # Check the final, repaired installation before the uninstall smoke test.
+          python -B $env:MAS_SHARED_RDP_TOOL verify-stage --bundle $env:MAS_SHARED_RDP_BUNDLE --sha256 $env:MAS_SHARED_RDP_SHA256 --layout app --out (Join-Path $smokeDir 'resources/local-rdp')
+          if ($LASTEXITCODE -ne 0) { throw 'The installed application differs from the locked FreeRDP release.' }
+
           # 3. Run the exact Apps & Features command, not the setup EXE's CLI shortcut.
           $subkey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\AUTO-MAS'
           $entry = "HKLM:\$subkey"
@@ -369,8 +391,55 @@ jobs:
           Move-Item -LiteralPath 'AUTO-MAS-Setup.exe' -Destination (Join-Path $artifactDir $env:SETUP_NAME)
 
       - name: 上传构建产物
+        if: ${{ !(github.repository == 'AITNR/AUTO-MAS' && github.ref == 'refs/heads/test/shared-rdp-runtime-rc2') }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: AUTO-MAS-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}
           path: dist/ci-artifacts/*
           if-no-files-found: error
+
+      - name: Verify portable package and seal both fork test builds
+        if: ${{ github.repository == 'AITNR/AUTO-MAS' && github.ref == 'refs/heads/test/shared-rdp-runtime-rc2' }}
+        env:
+          PORTABLE_NAME: AUTO-MAS-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.zip
+          SETUP_NAME: AUTO-MAS-Setup-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.exe
+          RECOVERY_PUBLIC_KEY: PFJTQUtleVZhbHVlPjxNb2R1bHVzPnhNSTVMb0xnbU8zOEliOEpzVEJqTUYrZElQTzB0ckZLNW8zVkk1WlZuMlE1djJRUGZrM0FFRHNBS3cvMTRIaXB0K2U4MFM0K3VxcU1DeEdGOVR6SDdta1haMXA5ZG40SDhyZjIxWXdyV2dsQStVZEppWDJLTjl2REkxVkgycUtJaGlvT3IxeXBEZkpRUituV2QzOVdsN3NaSnQ2ckpBcVFFeWxyZ0lHb2V2UDk3UFFEcEVZUFZHVnJaUk1PN0d5S01FUGNoaXZUYVhZcTY5UlNtVGpRcFdJTkorN1ZJUUphc3ZHQ1hXMFk5dUJJTG9lekpUbnVTVEVNT1FiTzh4bTVFY056c08vQ1g4RzhiRElyajU2dXU3cFVBMDdBYktNejdIbFhBLzNvVUNPUnIvUWxpZnNyd1BrSDVoV2lRMmpEcjBRRStXenRuZFVBMkRBQVVvaGVDZHFZNnBUUURSRW9paWRYZW1XdnYxQ2Q2cnRod3FDZ0ExYTljcU9wM01nYnpCZWg4N0hWYWlGU1paYVNJOGp5Rkg1S2RqaS9YSHVpWWxaRm52TmRNUjZtbnptcFhBWTgxRFNoSUI0SnR3VkZadjZFZ01ZMHI5VFZhY3p0MnZCdG5ZQUY2VW51SHNyb2hzZFBQc05OWmg3dWgxcDNqY25RSm8yR2JaOWErNzdyPC9Nb2R1bHVzPjxFeHBvbmVudD5BUUFCPC9FeHBvbmVudD48L1JTQUtleVZhbHVlPg==
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolsDir = Join-Path $env:RUNNER_TEMP 'mas-rc2-test-tooling'
+          $sealed = Join-Path $env:RUNNER_TEMP 'mas-rc2-sealed-packages'
+          New-Item -ItemType Directory -Path $toolsDir, $sealed | Out-Null
+          $upstream = 'https://raw.githubusercontent.com/Yomori-core/rdp-runtime/47d5c4b1aa9d952ed85a2531f2b26eabc5511962/tools'
+          $toolHashes = @{
+            'verify-test-portable.py' = '043d1b5f9ef19f078e47ad648a9274f1c887119b091dd2eb568fa059deb49ec3'
+            'Seal-Test-Package.ps1' = 'c6ec3885246ae31c755c3eea3ecf8073eca4458596f8409eb4fab93da87eae71'
+          }
+          foreach ($name in $toolHashes.Keys) {
+            $target = Join-Path $toolsDir $name
+            Invoke-WebRequest -Uri "$upstream/$name" -OutFile $target -MaximumRetryCount 3 -TimeoutSec 90
+            if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ine $toolHashes[$name]) { throw "Test tool SHA256 mismatch: $name" }
+          }
+          $portable = Join-Path $env:GITHUB_WORKSPACE "dist/ci-artifacts/$env:PORTABLE_NAME"
+          $installer = Join-Path $env:GITHUB_WORKSPACE "dist/ci-artifacts/$env:SETUP_NAME"
+          python -B (Join-Path $toolsDir 'verify-test-portable.py') --runtime $env:MAS_SHARED_RDP_BUNDLE --sha256 $env:MAS_SHARED_RDP_SHA256 --package $portable --entry 'AUTO-MAS.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'The portable package differs from the locked FreeRDP release.' }
+          $names = @('AUTO-MAS-rc2-test-win-x64-portable.zip','AUTO-MAS-rc2-test-win-x64-setup.exe')
+          $files = @($portable, $installer)
+          for ($i = 0; $i -lt $names.Length; $i++) {
+            $sum = Join-Path $toolsDir ($names[$i]+'.sha256')
+            $hash = (Get-FileHash -LiteralPath $files[$i] -Algorithm SHA256).Hash.ToLowerInvariant()
+            Set-Content -LiteralPath $sum -Value "$hash  $($names[$i])" -Encoding ascii
+            Write-Host "Verified package: $hash  $($names[$i])"
+            & (Join-Path $toolsDir 'Seal-Test-Package.ps1') -InputFile $files[$i] -ShaFile $sum -PublicKeyBase64 $env:RECOVERY_PUBLIC_KEY -Destination (Join-Path $sealed $names[$i])
+          }
+
+      - name: Upload only encrypted fork test builds
+        if: ${{ github.repository == 'AITNR/AUTO-MAS' && github.ref == 'refs/heads/test/shared-rdp-runtime-rc2' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sealed-AUTO-MAS-fork-shared-rdp-rc2
+          path: ${{ runner.temp }}/mas-rc2-sealed-packages/**
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
